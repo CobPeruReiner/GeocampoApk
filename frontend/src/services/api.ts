@@ -22,6 +22,7 @@ export const api = {
   initial: (token: string) => request<{ profile: Profile; portfolios: Portfolio[] }>('/field/initial', {}, token),
   route: (token: string, idTable: number, q = '') => request<{ portfolio: Portfolio; summary: { total: number; completed: number; unplanned: number }; items: RouteVisit[]; unplanned: RouteVisit[] }>(`/field/route?idTable=${idTable}&q=${encodeURIComponent(q)}`, {}, token),
   saveRoute: (token: string, idTable: number, assignmentIds: number[]) => request<{ message: string; routeId: number; action: 'created' | 'updated'; stops: number }>('/field/route', { method: 'POST', body: JSON.stringify({ idTable, assignmentIds }) }, token),
+  removeRouteStop: (token: string, idTable: number, assignmentId: number) => request<{ message: string }>(`/field/route/${assignmentId}?idTable=${idTable}`, { method: 'DELETE' }, token),
   clients: (token: string, idTable: number, q: string) => request<{ portfolio: Portfolio; items: Client[] }>(`/field/clients?idTable=${idTable}&q=${encodeURIComponent(q)}`, {}, token),
   client: (token: string, idTable: number, identifier: string) => request<{ item: Client }>(`/field/clients/${encodeURIComponent(identifier)}?idTable=${idTable}`, {}, token),
   history: (token: string, idTable: number, identifier: string) => request<{ items: ManagementRecord[]; summary: ManagementSummary }>(`/field/clients/${encodeURIComponent(identifier)}/history?idTable=${idTable}`, {}, token),
@@ -29,7 +30,8 @@ export const api = {
   managementDetail: (token: string, idTable: number, source: ManagementSource, id: number) => request<{ item: ManagementRecord }>(`/field/managements/${source}/${id}?idTable=${idTable}`, {}, token),
   addressCorrection: (token: string, idTable: number, identifier: string) => request<AddressCorrectionData>(`/field/clients/${encodeURIComponent(identifier)}/address-correction?idTable=${idTable}`, {}, token),
   saveAddressCorrection: (token: string, idTable: number, identifier: string, payload: AddressCorrectionInput) => request<{ message: string; id: number }>(`/field/clients/${encodeURIComponent(identifier)}/address-correction`, { method: 'POST', body: JSON.stringify({ idTable, ...payload }) }, token),
-  advisors: (token: string, idCartera: number) => request<{ items: Advisor[] }>(`/supervisor/advisors?idCartera=${idCartera}`, {}, token),
+  advisors: (token: string, idCartera: number, idTable: number) => request<{ items: Advisor[] }>(`/supervisor/advisors?idCartera=${idCartera}&idTable=${idTable}`, {}, token),
+  advisorRoute: (token: string, idTable: number, advisorId: number) => request<AdvisorRoutePlan>(`/supervisor/advisors/${advisorId}/route?idTable=${idTable}`, {}, token),
   managementOptions: (token: string, idTable: number, identifier: string) => request<ManagementOptions>(`/management/${encodeURIComponent(identifier)}/options?idTable=${idTable}`, {}, token),
   managementEffects: (token: string, actionId: number) => request<{ items: ManagementEffect[] }>(`/management/catalog/effects/${actionId}`, {}, token),
   managementMotives: (token: string, effectId: number) => request<{ items: ManagementOption[] }>(`/management/catalog/motives/${effectId}`, {}, token),
@@ -56,7 +58,8 @@ export type ManagementRecord = { id: number; source?: ManagementSource; source_l
 export type ManagementSummary = Record<ManagementSource, Record<'total' | 'CD' | 'CI' | 'NC' | 'OTROS', number>>;
 export type AddressCorrectionData = { assignment: { id_asignacion: number; address?: string; district?: string; department?: string; province?: string }; correction: { direccion_corregida?: string; direccion_search?: string; distrito_corregido?: string; latitud?: number | null; longitud?: number | null; validado?: number; fecha_registro?: string } | null };
 export type AddressCorrectionInput = { correctedAddress: string; searchAddress?: string; correctedDistrict?: string; latitude?: number | null; longitude?: number | null };
-export type Advisor = { id: number; name: string; assigned: number; managed_today: number; last_management_at?: string; latitude: number | null; longitude: number | null; live: boolean; location_source: string | null };
+export type Advisor = { id: number; name: string; assigned: number; managed_today: number; route_stops: number; route_active: boolean; last_management_at?: string; latitude: number | null; longitude: number | null; live: boolean; location_source: string | null };
+export type AdvisorRoutePlan = { advisor: { id: number; name: string }; week: { startDate: string; endDate: string }; route: { id: number } | null; items: Array<{ assignment_id: number; identifier: string; name: string; account?: string; suggested_address?: string; latitude: number | null; longitude: number | null; selected: boolean; locked: boolean; visit_order: number | null; visit_status?: string | null }> };
 export type ManagementOption = { id: number; name: string };
 export type ManagementEffect = ManagementOption & { promise: boolean };
 export type ManagementOptions = { client: { identifier: string; document?: string }; actions: ManagementOption[]; addresses: { id: number; address: string }[] };

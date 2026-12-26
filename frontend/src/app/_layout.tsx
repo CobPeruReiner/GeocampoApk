@@ -17,6 +17,7 @@ export default function RootLayout() {
           <Stack.Screen name="client/[id]/history/[managementId]" options={{ animation: 'slide_from_right' }} />
           <Stack.Screen name="client/[id]/address" options={{ animation: 'slide_from_right' }} />
           <Stack.Screen name="management/[id]" options={{ animation: 'slide_from_bottom' }} />
+          <Stack.Screen name="supervisor-route/[advisorId]" options={{ animation: 'slide_from_right' }} />
         </Stack>
       </FieldSessionProvider>
     </SafeAreaProvider>

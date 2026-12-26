@@ -86,9 +86,13 @@ async function plannerData(portfolio, advisorId, date) {
     ORDER BY CASE WHEN hrd.orden_visita IS NULL THEN 1 ELSE 0 END, hrd.orden_visita, ga.fecha_asignacion DESC, ga.id_asignacion DESC`,
     [route?.id_hoja_ruta || 0, advisor.id, portfolio.id_table, portfolio.id_cartera],
   );
+  const items = rows.map((row) => ({ ...row, assignment_id: Number(row.assignment_id), route_detail_id: row.route_detail_id ? Number(row.route_detail_id) : null, visit_order: row.visit_order ? Number(row.visit_order) : null, latitude: row.latitude === null ? null : Number(row.latitude), longitude: row.longitude === null ? null : Number(row.longitude), selected: Boolean(row.route_detail_id) && row.visit_status !== 'CANCELADO', locked: row.visit_status === 'VISITADO' }));
+  // Una cabecera sin paradas que sigan existiendo en la cartera no representa una
+  // ruta visible. Esto puede ocurrir tras reemplazar la base de una cartera.
+  const hasVisibleStops = items.some((item) => item.selected);
   return {
-    advisor, portfolio, week, route: route ? { id: Number(route.id_hoja_ruta) } : null,
-    items: rows.map((row) => ({ ...row, assignment_id: Number(row.assignment_id), route_detail_id: row.route_detail_id ? Number(row.route_detail_id) : null, visit_order: row.visit_order ? Number(row.visit_order) : null, latitude: row.latitude === null ? null : Number(row.latitude), longitude: row.longitude === null ? null : Number(row.longitude), selected: Boolean(row.route_detail_id) && row.visit_status !== 'CANCELADO', locked: row.visit_status === 'VISITADO' })),
+    advisor, portfolio, week, route: route && hasVisibleStops ? { id: Number(route.id_hoja_ruta) } : null,
+    items,
   };
 }
 
@@ -101,6 +105,10 @@ router.get("/advisors", async (req, res, next) => {
   try {
     const idCartera = Number(req.query.idCartera);
     if (!Number.isInteger(idCartera) || idCartera <= 0) return res.status(400).json({ message: "Cartera inválida." });
+    const portfolio = await portfolioForSupervisor(req.user.id, req.query.idTable);
+    if (Number(portfolio.id_cartera) !== idCartera) return res.status(400).json({ message: "La cartera seleccionada no coincide con la tabla solicitada." });
+    const table = safeIdentifier(portfolio.table_name);
+    const week = weekRange(dateValue(req.query.date));
     const [procedureSets] = await pool.query('CALL GetAsesoresByCartera2(?)', [idCartera]);
     const procedureRows = Array.isArray(procedureSets) && Array.isArray(procedureSets[0]) ? procedureSets[0] : [];
     const advisorIds = [...new Set(procedureRows.map((row) => Number(row.IDPERSONAL)).filter(Number.isInteger))];
@@ -114,21 +122,36 @@ router.get("/advisors", async (req, res, next) => {
     const liveGroup = hasLiveLocation ? ', u.latitud, u.longitud, u.actualizado_en, u.jornada_activa' : '';
     const [rows] = await pool.execute(
       `SELECT p.IDPERSONAL AS id, TRIM(CONCAT(COALESCE(p.NOMBRES,''), ' ', COALESCE(p.APELLIDOS,''))) AS name,
-        COUNT(DISTINCT ga.id_asignacion) AS assigned,
+        COUNT(DISTINCT CASE WHEN c.id IS NOT NULL THEN ga.id_asignacion END) AS assigned,
         COUNT(DISTINCT CASE WHEN g.FECHA >= CURDATE() THEN g.ID END) AS managed_today,
         MAX(g.FECHA) AS last_management_at,
         COALESCE(${liveLatitude} SUBSTRING_INDEX(GROUP_CONCAT(CASE WHEN g.latitud IS NOT NULL AND g.longitud IS NOT NULL AND g.latitud <> 0 AND g.longitud <> 0 THEN g.latitud END ORDER BY g.FECHA DESC), ',', 1)) AS latitude,
         COALESCE(${liveLongitude} SUBSTRING_INDEX(GROUP_CONCAT(CASE WHEN g.latitud IS NOT NULL AND g.longitud IS NOT NULL AND g.latitud <> 0 AND g.longitud <> 0 THEN g.longitud END ORDER BY g.FECHA DESC), ',', 1)) AS longitude,
+         (SELECT COUNT(*)
+          FROM geocampo_hoja_ruta route
+          INNER JOIN geocampo_hoja_ruta_detalle route_detail ON route_detail.id_hoja_ruta = route.id_hoja_ruta
+          INNER JOIN geocampo_estado_ruta route_state ON route_state.id_estado_ruta = route.id_estado_ruta
+          INNER JOIN geocampo_asignacion route_assignment ON route_assignment.id_asignacion = route_detail.id_asignacion
+            AND route_assignment.activo = 1 AND route_assignment.id_table = ? AND route_assignment.id_cartera = ?
+          INNER JOIN ${table} route_account ON route_account.id = route_assignment.id_cuenta_campo
+          LEFT JOIN geocampo_estado_visita visit_state ON visit_state.id_estado_visita = route_detail.id_estado_visita
+          WHERE route.id_asesor = p.IDPERSONAL
+            AND COALESCE(route.tipo_ruta, 'DIARIA') = 'SEMANAL'
+            AND route.fecha_inicio_semana = ? AND route.fecha_fin_semana = ?
+            AND route_state.codigo IN ('CREADA', 'EN_PROCESO')
+            AND COALESCE(route_account.ESTADO, 'ACTIVO') = 'ACTIVO'
+            AND COALESCE(visit_state.codigo, 'AGENDADO') <> 'CANCELADO') AS route_stops,
         ${liveUpdatedAt}
       FROM personal p
-      LEFT JOIN geocampo_asignacion ga ON ga.id_asesor = p.IDPERSONAL AND ga.id_cartera = ? AND ga.activo = 1
+      LEFT JOIN geocampo_asignacion ga ON ga.id_asesor = p.IDPERSONAL AND ga.id_table = ? AND ga.id_cartera = ? AND ga.activo = 1
+      LEFT JOIN ${table} c ON c.id = ga.id_cuenta_campo AND COALESCE(c.ESTADO, 'ACTIVO') = 'ACTIVO'
       LEFT JOIN GEOCAMPO g ON g.IDPERSONAL = p.IDPERSONAL AND g.IDCARTERA = ? AND g.FECHA >= DATE_SUB(NOW(), INTERVAL 7 DAY)
       ${liveJoin}
       WHERE p.IDPERSONAL IN (${placeholders})
       GROUP BY p.IDPERSONAL, p.NOMBRES, p.APELLIDOS${liveGroup} ORDER BY name`,
-      [idCartera, idCartera, ...advisorIds],
+       [portfolio.id_table, portfolio.id_cartera, week.startDate, week.endDate, portfolio.id_table, idCartera, idCartera, ...advisorIds],
     );
-    res.json({ items: rows.map((row) => ({ ...row, id: Number(row.id), assigned: Number(row.assigned || 0), managed_today: Number(row.managed_today || 0), latitude: row.latitude === null ? null : Number(row.latitude), longitude: row.longitude === null ? null : Number(row.longitude), live: Boolean(row.live_updated_at), location_source: row.latitude === null ? null : row.live_updated_at ? "Ubicación en jornada" : "Última gestión registrada" })) });
+    res.json({ items: rows.map((row) => ({ ...row, id: Number(row.id), assigned: Number(row.assigned || 0), managed_today: Number(row.managed_today || 0), route_stops: Number(row.route_stops || 0), route_active: Number(row.route_stops || 0) > 0, latitude: row.latitude === null ? null : Number(row.latitude), longitude: row.longitude === null ? null : Number(row.longitude), live: Boolean(row.live_updated_at), location_source: row.latitude === null ? null : row.live_updated_at ? "Ubicación en jornada" : "Última gestión registrada" })) });
   } catch (error) { next(error); }
 });
 

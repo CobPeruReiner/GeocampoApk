@@ -248,14 +248,15 @@ router.get("/route", async (req, res, next) => {
     const filters = [
       "hr.id_asesor = ?",
       "COALESCE(hr.tipo_ruta, 'DIARIA') = 'SEMANAL'",
+      "er.codigo IN ('CREADA', 'EN_PROCESO')",
       "COALESCE(tb.ESTADO, 'ACTIVO') = 'ACTIVO'",
-      "((hr.id_periodo IS NULL AND hr.fecha_inicio_semana = ? AND hr.fecha_fin_semana = ?) OR hr.id_periodo IN (SELECT id_periodo FROM geocampo_periodo WHERE activo = 1 AND ? BETWEEN fecha_inicio AND fecha_fin))",
+      "hr.fecha_inicio_semana = ? AND hr.fecha_fin_semana = ?",
+      "COALESCE(ev.codigo, 'AGENDADO') <> 'CANCELADO'",
     ];
     const params = [
       req.user.id,
       week.startDate,
       week.endDate,
-      week.referenceDate,
     ];
     if (query) {
       filters.push(
@@ -271,6 +272,7 @@ router.get("/route", async (req, res, next) => {
       SUM(CASE WHEN COALESCE(ev.codigo, 'PENDIENTE') IN ('VISITADO','GESTIONADO','CERRADO') THEN 1 ELSE 0 END) AS completed
       FROM geocampo_hoja_ruta hr
       INNER JOIN geocampo_hoja_ruta_detalle hrd ON hrd.id_hoja_ruta = hr.id_hoja_ruta
+      INNER JOIN geocampo_estado_ruta er ON er.id_estado_ruta = hr.id_estado_ruta
       INNER JOIN geocampo_asignacion ga ON ga.id_asignacion = hrd.id_asignacion AND ga.activo = 1 AND ga.id_asesor = hr.id_asesor
       INNER JOIN ${table} tb ON tb.id = ga.id_cuenta_campo
       LEFT JOIN geocampo_estado_visita ev ON ev.id_estado_visita = hrd.id_estado_visita
@@ -288,6 +290,7 @@ router.get("/route", async (req, res, next) => {
         COALESCE(dc.direccion_corregida, dc.direccion_search, '') AS address
       FROM geocampo_hoja_ruta hr
       INNER JOIN geocampo_hoja_ruta_detalle hrd ON hrd.id_hoja_ruta = hr.id_hoja_ruta
+      INNER JOIN geocampo_estado_ruta er ON er.id_estado_ruta = hr.id_estado_ruta
       INNER JOIN geocampo_asignacion ga ON ga.id_asignacion = hrd.id_asignacion AND ga.activo = 1 AND ga.id_asesor = hr.id_asesor
       INNER JOIN ${table} tb ON tb.id = ga.id_cuenta_campo
       LEFT JOIN geocampo_direccion_corregida dc ON dc.id_direccion_corregida = (
@@ -333,13 +336,16 @@ router.get("/route", async (req, res, next) => {
         AND NOT EXISTS (
           SELECT 1 FROM geocampo_hoja_ruta hr
           INNER JOIN geocampo_hoja_ruta_detalle hrd ON hrd.id_hoja_ruta = hr.id_hoja_ruta
+          INNER JOIN geocampo_estado_ruta er ON er.id_estado_ruta = hr.id_estado_ruta
+          LEFT JOIN geocampo_estado_visita ev ON ev.id_estado_visita = hrd.id_estado_visita
           WHERE hrd.id_asignacion = ga.id_asignacion AND hr.id_asesor = ?
             AND COALESCE(hr.tipo_ruta, 'DIARIA') = 'SEMANAL'
-            AND ((hr.id_periodo IS NULL AND hr.fecha_inicio_semana = ? AND hr.fecha_fin_semana = ?)
-              OR hr.id_periodo IN (SELECT id_periodo FROM geocampo_periodo WHERE activo = 1 AND ? BETWEEN fecha_inicio AND fecha_fin))
+            AND er.codigo IN ('CREADA', 'EN_PROCESO')
+            AND COALESCE(ev.codigo, 'AGENDADO') <> 'CANCELADO'
+            AND hr.fecha_inicio_semana = ? AND hr.fecha_fin_semana = ?
         )
       ORDER BY ga.fecha_asignacion DESC, ga.id_asignacion DESC LIMIT ?`,
-      [portfolio.id_cartera, req.user.id, portfolio.id_table, portfolio.id_cartera, req.user.id, week.startDate, week.endDate, week.referenceDate, limit],
+      [portfolio.id_cartera, req.user.id, portfolio.id_table, portfolio.id_cartera, req.user.id, week.startDate, week.endDate, limit],
     );
     const unplanned = unplannedRows.map((row) => ({
       ...row,
@@ -367,6 +373,7 @@ router.post('/route', async (req, res, next) => {
   let connection;
   try {
     const portfolio = await portfolioForUser(req.user.id, req.body.idTable);
+    const table = safeIdentifier(portfolio.table_name);
     const week = weekRange(dateValue(req.body.date));
     const assignmentIds = [...new Set((Array.isArray(req.body.assignmentIds) ? req.body.assignmentIds : [])
       .map(Number).filter((id) => Number.isInteger(id) && id > 0))];
@@ -376,9 +383,11 @@ router.post('/route', async (req, res, next) => {
     await connection.beginTransaction();
     const placeholders = assignmentIds.map(() => '?').join(',');
     const [owned] = await connection.execute(
-      `SELECT id_asignacion FROM geocampo_asignacion
-       WHERE id_asesor = ? AND id_table = ? AND id_cartera = ? AND activo = 1
-         AND id_asignacion IN (${placeholders})`,
+      `SELECT ga.id_asignacion FROM geocampo_asignacion ga
+       INNER JOIN ${table} tb ON tb.id = ga.id_cuenta_campo
+       WHERE ga.id_asesor = ? AND ga.id_table = ? AND ga.id_cartera = ? AND ga.activo = 1
+         AND COALESCE(tb.ESTADO, 'ACTIVO') = 'ACTIVO'
+         AND ga.id_asignacion IN (${placeholders})`,
       [req.user.id, portfolio.id_table, portfolio.id_cartera, ...assignmentIds],
     );
     if (owned.length !== assignmentIds.length) {
@@ -424,6 +433,60 @@ router.post('/route', async (req, res, next) => {
     await connection.execute('INSERT INTO geocampo_hoja_ruta_historial (id_hoja_ruta, tipo_evento, valor_nuevo, observacion, id_usuario, fecha_evento) VALUES (?, ?, ?, ?, ?, NOW())', [routeId, action === 'created' ? 'CREACION_RUTA' : 'ACTUALIZACION_ORDEN', String(assignmentIds.length), 'Ruta semanal guardada desde la aplicación móvil por el gestor.', req.user.id]);
     await connection.commit();
     res.status(201).json({ message: action === 'created' ? 'Tu ruta semanal fue creada.' : 'Tu ruta semanal fue actualizada.', routeId, action, stops: assignmentIds.length });
+  } catch (error) {
+    if (connection) await connection.rollback();
+    next(error);
+  } finally { connection?.release(); }
+});
+
+// Retirar una parada no desasigna la cuenta: vuelve a quedar disponible para que
+// el gestor la programe otra vez durante la misma semana. Las visitas cerradas se
+// mantienen por trazabilidad operativa.
+router.delete('/route/:assignmentId', async (req, res, next) => {
+  let connection;
+  try {
+    const assignmentId = Number(req.params.assignmentId);
+    if (!Number.isInteger(assignmentId) || assignmentId <= 0) {
+      return res.status(400).json({ message: 'La cuenta de ruta no es válida.' });
+    }
+    const portfolio = await portfolioForUser(req.user.id, req.query.idTable);
+    const week = weekRange(dateValue(req.query.date));
+    connection = await pool.getConnection();
+    await connection.beginTransaction();
+    const [cancelledRows] = await connection.execute(
+      "SELECT id_estado_visita AS id FROM geocampo_estado_visita WHERE codigo = 'CANCELADO' AND activo = 1 LIMIT 1",
+    );
+    if (!cancelledRows[0]) throw new Error('No está disponible el estado para retirar la parada.');
+    const [details] = await connection.execute(
+      `SELECT hrd.id_detalle, ev.codigo AS status, hr.id_hoja_ruta
+       FROM geocampo_hoja_ruta hr
+       INNER JOIN geocampo_hoja_ruta_detalle hrd ON hrd.id_hoja_ruta = hr.id_hoja_ruta
+       LEFT JOIN geocampo_estado_visita ev ON ev.id_estado_visita = hrd.id_estado_visita
+       INNER JOIN geocampo_asignacion ga ON ga.id_asignacion = hrd.id_asignacion
+       WHERE hr.id_asesor = ? AND hrd.id_asignacion = ?
+         AND ga.id_table = ? AND ga.id_cartera = ? AND ga.activo = 1
+         AND COALESCE(hr.tipo_ruta, 'DIARIA') = 'SEMANAL'
+         AND hr.fecha_inicio_semana = ? AND hr.fecha_fin_semana = ?
+       ORDER BY hr.id_hoja_ruta DESC LIMIT 1`,
+      [req.user.id, assignmentId, portfolio.id_table, portfolio.id_cartera, week.startDate, week.endDate],
+    );
+    const detail = details[0];
+    if (!detail) throw Object.assign(new Error('La cuenta no forma parte de tu ruta semanal actual.'), { status: 404 });
+    if (detail.status === 'VISITADO') {
+      throw Object.assign(new Error('No puedes retirar una visita ya gestionada.'), { status: 409 });
+    }
+    if (detail.status !== 'CANCELADO') {
+      await connection.execute(
+        'UPDATE geocampo_hoja_ruta_detalle SET id_estado_visita = ?, fecha_actualizacion = NOW() WHERE id_detalle = ?',
+        [cancelledRows[0].id, detail.id_detalle],
+      );
+      await connection.execute(
+        'INSERT INTO geocampo_hoja_ruta_historial (id_hoja_ruta, tipo_evento, valor_nuevo, observacion, id_usuario, fecha_evento) VALUES (?, ?, ?, ?, ?, NOW())',
+        [detail.id_hoja_ruta, 'RETIRO_PARADA', String(assignmentId), 'El gestor retiró una cuenta de su ruta semanal desde la aplicación móvil.', req.user.id],
+      );
+    }
+    await connection.commit();
+    res.json({ message: 'La cuenta fue retirada de tu ruta. Sigue asignada y puedes volver a programarla cuando lo necesites.' });
   } catch (error) {
     if (connection) await connection.rollback();
     next(error);
